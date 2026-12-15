@@ -1,0 +1,648 @@
+{
+  "name": "Order to Invoice \u2014 Idempotency, Batching, Retries, DLQ",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "order-invoice",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "2d907625-7c76-43f5-b8d4-f3f4602af520",
+      "name": "Webhook Order Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "8d8c3fef-6b5d-4382-a418-b74e76aa0a68"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 1) Validate the order and recompute totals on the server.\n// Never trust a total sent by the client.\nconst body = $input.first().json.body || $input.first().json;\nconst headers = $input.first().json.headers || {};\nconst key = headers['idempotency-key'] || body.idempotencyKey || '';\nconst errors = [];\nif (!key || key.length < 8) errors.push('Idempotency-Key header required (min 8 chars)');\nif (!body.customer) errors.push('customer required');\nif (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(body.email || '')) errors.push('valid email required');\nif (!Array.isArray(body.items) || body.items.length === 0) errors.push('at least one item required');\n(body.items || []).forEach((it, i) => {\n  if (!it.name) errors.push(`items[${i}].name required`);\n  if (!Number.isInteger(it.qty) || it.qty <= 0) errors.push(`items[${i}].qty must be a positive integer`);\n  if (typeof it.unitPrice !== 'number' || it.unitPrice < 0) errors.push(`items[${i}].unitPrice must be >= 0`);\n});\nconst round2 = n => Math.round(n * 100) / 100;\nconst subtotal = (body.items || []).reduce((s, it) => s + it.qty * it.unitPrice, 0);\nconst discount = subtotal * (body.discountPct || 0) / 100;\nconst tax = (subtotal - discount) * 0.05;\nreturn [{ json: {\n  valid: errors.length === 0, errors, idempotencyKey: key,\n  order: { customer: body.customer, email: body.email, currency: body.currency || 'USD',\n           discountPct: body.discountPct || 0, items: body.items || [] },\n  totals: { subtotal: round2(subtotal), discount: round2(discount),\n            tax: round2(tax), total: round2(subtotal - discount + tax) }\n}}];\n"
+      },
+      "id": "bdfc4420-fc16-43bb-9741-de4e2ad39786",
+      "name": "Validate Order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4bf5bdb7-2ea9-4444-83d6-4458779004e1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0fa7f3d0-fe3c-49df-bbf1-7fad5ea35226",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 2) Idempotency check.\n// Same key + same payload  -> return the existing invoice (no duplicate).\n// Same key + other payload -> 409 conflict.\n// Demo store is workflow static data. In production use Postgres with a\n// UNIQUE constraint on idempotency_key so concurrent requests cannot race.\nconst store = $getWorkflowStaticData('global');\nstore.invoices = store.invoices || {};\nstore.queue = store.queue || [];\nconst { order, totals, idempotencyKey } = $input.first().json;\n\nfunction hash(str) {\n  let h = 0x811c9dc5;\n  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }\n  return ('0000000' + h.toString(16)).slice(-8);\n}\nconst canonical = JSON.stringify({\n  customer: String(order.customer).trim().toLowerCase(),\n  email: String(order.email).trim().toLowerCase(),\n  currency: order.currency, discountPct: order.discountPct,\n  items: [...order.items].sort((a, b) => a.name.localeCompare(b.name))\n});\nconst payloadHash = hash(canonical);\nconst existing = store.invoices[idempotencyKey];\n\nif (existing && existing.payloadHash !== payloadHash) {\n  return [{ json: { conflict: true, duplicate: false, statusCode: 409,\n    error: 'Idempotency-Key already used with a different payload' } }];\n}\nif (existing) {\n  return [{ json: { conflict: false, duplicate: true, statusCode: 200,\n    message: 'Duplicate blocked. Existing invoice returned.',\n    invoice: existing.invoice } }];\n}\nconst invoice = {\n  number: 'INV-' + hash(idempotencyKey).toUpperCase(),\n  idempotencyKey, payloadHash,\n  customer: order.customer, email: order.email, currency: order.currency,\n  items: order.items, discountPct: order.discountPct, totals,\n  status: 'QUEUED', createdAt: new Date().toISOString()\n};\nstore.invoices[idempotencyKey] = { payloadHash, invoice };\nreturn [{ json: { conflict: false, duplicate: false, invoice } }];\n"
+      },
+      "id": "b99f9ac7-1209-4f3d-a91d-c95e914b194c",
+      "name": "Idempotency Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "70dd10d5-1782-4016-a724-75474cfa5132",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "8f3bdea3-53e6-4a5c-908d-0e458db3dc1a",
+      "name": "Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "2994c4a2-2030-4728-9d1c-d8cc40deb88d",
+              "leftValue": "={{ $json.conflict }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b354c2b5-b8b4-48db-b126-56da12db8eb2",
+      "name": "Conflict?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 3) Batching: queue the invoice. Flush when 5 are waiting,\n// otherwise the schedule trigger flushes the partial batch every minute.\nconst store = $getWorkflowStaticData('global');\nstore.queue = store.queue || [];\nconst { invoice } = $input.first().json;\nstore.queue.push(invoice);\nreturn [{ json: { invoice, queued: store.queue.length, batchReady: store.queue.length >= 5 } }];\n"
+      },
+      "id": "dd8cc80f-eb55-4a32-a968-419896c16d04",
+      "name": "Enqueue For Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c460e319-ad86-4edb-99d7-235d2cc84ae3",
+              "leftValue": "={{ $json.batchReady }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9f69b14d-6861-49fb-8c2d-9e7465281a6c",
+      "name": "Batch Full?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 4) Flush one batch (max 5 here, raise for production throughput).\n// Returns one item per invoice so delivery retries run per invoice,\n// not for the whole batch.\nconst store = $getWorkflowStaticData('global');\nstore.queue = store.queue || [];\nstore.batchSeq = (store.batchSeq || 0) + 1;\nconst batch = store.queue.splice(0, 5);\nif (batch.length === 0) return [{ json: { empty: true } }];\nreturn batch.map(invoice => ({ json: {\n  invoice: { ...invoice, status: 'GENERATED', batchId: 'BATCH-' + store.batchSeq }\n}}));\n"
+      },
+      "id": "e49492b3-3407-4a7f-9ef0-30cd4217b245",
+      "name": "Flush Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 5) Deliver the invoice.\n// Demo provider is simulated. In production replace this Code node with an\n// HTTP Request / email node and KEEP the retry settings on the node:\n// retryOnFail = true, maxTries = 3, waitBetweenTries = 2000 ms.\n// n8n then retries transient provider failures with a growing wait.\nconst { invoice } = $input.first().json;\nif (!invoice) return [{ json: { empty: true } }];\n// Simulated provider call. Swap for a real API request.\nconst delivered = true;\nif (!delivered) throw new Error('Invoice provider returned 503');\nreturn [{ json: { invoice: { ...invoice, status: 'SENT', sentAt: new Date().toISOString() } } }];\n"
+      },
+      "id": "cca72f80-1306-4f91-8c44-637109662112",
+      "name": "Deliver Invoice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        380
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 6) Persist final status back into the idempotency store,\n// so a later duplicate submit returns the SENT invoice.\nconst store = $getWorkflowStaticData('global');\nstore.invoices = store.invoices || {};\nconst { invoice } = $input.first().json;\nif (invoice && store.invoices[invoice.idempotencyKey]) {\n  store.invoices[invoice.idempotencyKey].invoice = invoice;\n}\nreturn [{ json: { statusCode: 201, message: 'Invoice generated and delivered', invoice } }];\n"
+      },
+      "id": "e8610346-c012-4efb-9a37-763e6d963533",
+      "name": "Mark Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 7) Dead letter queue: delivery failed after all retries.\n// Park the invoice for inspection and manual replay instead of losing it.\nconst store = $getWorkflowStaticData('global');\nstore.dlq = store.dlq || [];\nconst item = $input.first().json;\nconst invoice = item.invoice || null;\nif (invoice) {\n  invoice.status = 'FAILED_DLQ';\n  store.dlq.push({ invoice, failedAt: new Date().toISOString(), error: item.error?.message || 'delivery failed' });\n  if (store.invoices?.[invoice.idempotencyKey]) store.invoices[invoice.idempotencyKey].invoice = invoice;\n}\nreturn [{ json: { statusCode: 202, message: 'Invoice parked in dead letter queue for replay', invoice } }];\n"
+      },
+      "id": "80488892-463b-4f78-a404-dd8be15ee2e7",
+      "name": "Dead Letter Queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "e1e90a43-500e-4519-8818-03b5e39aef98",
+      "name": "Schedule Batch Flush",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        1540,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 4) Flush one batch (max 5 here, raise for production throughput).\n// Returns one item per invoice so delivery retries run per invoice,\n// not for the whole batch.\nconst store = $getWorkflowStaticData('global');\nstore.queue = store.queue || [];\nstore.batchSeq = (store.batchSeq || 0) + 1;\nconst batch = store.queue.splice(0, 5);\nif (batch.length === 0) return [{ json: { empty: true } }];\nreturn batch.map(invoice => ({ json: {\n  invoice: { ...invoice, status: 'GENERATED', batchId: 'BATCH-' + store.batchSeq }\n}}));\n"
+      },
+      "id": "9f0f76dc-7b5d-473a-87d9-2937c8846de8",
+      "name": "Flush Partial Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 5) Deliver the invoice.\n// Demo provider is simulated. In production replace this Code node with an\n// HTTP Request / email node and KEEP the retry settings on the node:\n// retryOnFail = true, maxTries = 3, waitBetweenTries = 2000 ms.\n// n8n then retries transient provider failures with a growing wait.\nconst { invoice } = $input.first().json;\nif (!invoice) return [{ json: { empty: true } }];\n// Simulated provider call. Swap for a real API request.\nconst delivered = true;\nif (!delivered) throw new Error('Invoice provider returned 503');\nreturn [{ json: { invoice: { ...invoice, status: 'SENT', sentAt: new Date().toISOString() } } }];\n"
+      },
+      "id": "82080f83-e384-4fd4-82fb-a709687806e7",
+      "name": "Deliver Invoice (Scheduled)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        640
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 6) Persist final status back into the idempotency store,\n// so a later duplicate submit returns the SENT invoice.\nconst store = $getWorkflowStaticData('global');\nstore.invoices = store.invoices || {};\nconst { invoice } = $input.first().json;\nif (invoice && store.invoices[invoice.idempotencyKey]) {\n  store.invoices[invoice.idempotencyKey].invoice = invoice;\n}\nreturn [{ json: { statusCode: 201, message: 'Invoice generated and delivered', invoice } }];\n"
+      },
+      "id": "f83b6f07-efdc-4f39-bf70-6e2d861fa1e9",
+      "name": "Mark Sent (Scheduled)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        580
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// 7) Dead letter queue: delivery failed after all retries.\n// Park the invoice for inspection and manual replay instead of losing it.\nconst store = $getWorkflowStaticData('global');\nstore.dlq = store.dlq || [];\nconst item = $input.first().json;\nconst invoice = item.invoice || null;\nif (invoice) {\n  invoice.status = 'FAILED_DLQ';\n  store.dlq.push({ invoice, failedAt: new Date().toISOString(), error: item.error?.message || 'delivery failed' });\n  if (store.invoices?.[invoice.idempotencyKey]) store.invoices[invoice.idempotencyKey].invoice = invoice;\n}\nreturn [{ json: { statusCode: 202, message: 'Invoice parked in dead letter queue for replay', invoice } }];\n"
+      },
+      "id": "81e12a1c-4701-496b-b35c-61cdfda07255",
+      "name": "Dead Letter Queue (Scheduled)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 200 }}"
+        }
+      },
+      "id": "a1a0a767-f999-4b3f-a83e-b69dd888e1f0",
+      "name": "Respond Invalid 422",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 200 }}"
+        }
+      },
+      "id": "2fbf9dbc-f5a0-482c-a332-f66f3bf81e5e",
+      "name": "Respond Duplicate Invoice",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 200 }}"
+        }
+      },
+      "id": "cb5f373c-a8e4-4e87-a4db-05112c04073e",
+      "name": "Respond Conflict 409",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 200 }}"
+        }
+      },
+      "id": "c62322b2-f695-4331-a107-6ea33fe4ce28",
+      "name": "Respond Accepted 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 200 }}"
+        }
+      },
+      "id": "ad3472b9-f8f1-4e87-a237-08eba02c3865",
+      "name": "Respond Invoice Created",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 200 }}"
+        }
+      },
+      "id": "40dc02ca-0478-44d7-9b73-cb22fe687937",
+      "name": "Respond Parked In DLQ",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2200,
+        480
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Order Intake": {
+      "main": [
+        [
+          {
+            "node": "Validate Order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Order": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Idempotency Check",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Invalid 422",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Idempotency Check": {
+      "main": [
+        [
+          {
+            "node": "Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Respond Duplicate Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Conflict?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conflict?": {
+      "main": [
+        [
+          {
+            "node": "Respond Conflict 409",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Enqueue For Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enqueue For Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Full?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Full?": {
+      "main": [
+        [
+          {
+            "node": "Flush Batch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Accepted 202",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flush Batch": {
+      "main": [
+        [
+          {
+            "node": "Deliver Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deliver Invoice": {
+      "main": [
+        [
+          {
+            "node": "Mark Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Dead Letter Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Sent": {
+      "main": [
+        [
+          {
+            "node": "Respond Invoice Created",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dead Letter Queue": {
+      "main": [
+        [
+          {
+            "node": "Respond Parked In DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Batch Flush": {
+      "main": [
+        [
+          {
+            "node": "Flush Partial Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flush Partial Batch": {
+      "main": [
+        [
+          {
+            "node": "Deliver Invoice (Scheduled)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deliver Invoice (Scheduled)": {
+      "main": [
+        [
+          {
+            "node": "Mark Sent (Scheduled)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Dead Letter Queue (Scheduled)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

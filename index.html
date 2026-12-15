@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Order to Invoice Automation — n8n Demo</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: Inter, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f4f7f7; color: #12272b; }
+  header { background: #0d2b30; color: #fff; padding: 22px 32px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  header h1 { font-size: 22px; font-weight: 700; }
+  header p { color: #9fd8d2; font-size: 13px; margin-top: 4px; }
+  .badge { background: #14b8a6; color: #04211d; font-weight: 700; font-size: 12px; padding: 6px 12px; border-radius: 999px; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 24px; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .metric { background: #fff; border: 1px solid #dce8e8; border-radius: 14px; padding: 16px; }
+  .metric .num { font-size: 28px; font-weight: 800; color: #0d766e; }
+  .metric .lbl { font-size: 12px; color: #5b7378; text-transform: uppercase; letter-spacing: .06em; margin-top: 2px; }
+  .pipeline { background: #fff; border: 1px solid #dce8e8; border-radius: 14px; padding: 18px; margin-bottom: 20px; overflow-x: auto; }
+  .steps { display: flex; align-items: center; gap: 8px; min-width: 900px; }
+  .step { flex: 1; text-align: center; background: #eef7f6; border: 1.5px solid #c8e6e2; border-radius: 12px; padding: 12px 6px; transition: all .3s; }
+  .step.active { background: #14b8a6; border-color: #0d766e; color: #fff; transform: translateY(-2px); }
+  .step b { display: block; font-size: 13px; }
+  .step span { font-size: 11px; opacity: .75; }
+  .arrow { color: #14b8a6; font-weight: 800; }
+  .grid { display: grid; grid-template-columns: 380px 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: #fff; border: 1px solid #dce8e8; border-radius: 14px; padding: 20px; margin-bottom: 20px; }
+  .card h2 { font-size: 16px; margin-bottom: 14px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: #416065; margin: 12px 0 5px; text-transform: uppercase; letter-spacing: .05em; }
+  input, select { width: 100%; padding: 10px 12px; border: 1.5px solid #cfdfdf; border-radius: 9px; font-size: 14px; background: #fbfdfd; }
+  input:focus, select:focus { outline: 2px solid #14b8a6; border-color: transparent; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  button { width: 100%; padding: 12px; border: 0; border-radius: 10px; font-size: 14px; font-weight: 700; cursor: pointer; margin-top: 12px; transition: filter .15s; }
+  button:hover { filter: brightness(1.07); }
+  .primary { background: #0d766e; color: #fff; }
+  .secondary { background: #e6f2f1; color: #0d4f49; }
+  .warn { background: #fef3c7; color: #92400e; }
+  .keyrow { display: flex; gap: 8px; } .keyrow input { font-family: monospace; font-size: 12px; }
+  .keyrow button { width: auto; margin-top: 0; padding: 10px 14px; }
+  .batchbar { height: 12px; background: #e6f2f1; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  .batchfill { height: 100%; width: 0; background: linear-gradient(90deg, #14b8a6, #0d766e); transition: width .4s; }
+  .small { font-size: 12px; color: #5b7378; margin-top: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: #5b7378; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; padding: 8px 6px; border-bottom: 2px solid #e6f2f1; }
+  td { padding: 9px 6px; border-bottom: 1px solid #eef4f4; }
+  .pill { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; }
+  .QUEUED { background: #fef3c7; color: #92400e; } .SENT { background: #d1fae5; color: #065f46; }
+  .FAILED_DLQ { background: #fee2e2; color: #991b1b; } .GENERATED { background: #dbeafe; color: #1e40af; }
+  #log { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; line-height: 1.75; max-height: 320px; overflow-y: auto; }
+  #log .t { color: #94a8ac; } #log .duplicate, #log .conflict { color: #b45309; font-weight: 700; }
+  #log .sent { color: #047857; } #log .dlq { color: #b91c1c; font-weight: 700; } #log .retry { color: #b45309; }
+  .invoice { border: 1.5px dashed #b9d6d3; border-radius: 12px; padding: 20px; background: #fbfefe; }
+  .invoice .head { display: flex; justify-content: space-between; margin-bottom: 14px; }
+  .invoice .total { font-size: 22px; font-weight: 800; color: #0d766e; text-align: right; margin-top: 12px; }
+  .empty { color: #94a8ac; font-size: 14px; text-align: center; padding: 24px 0; }
+  footer { text-align: center; color: #7b9297; font-size: 12.5px; padding: 8px 24px 32px; }
+  footer a { color: #0d766e; font-weight: 600; }
+  @media print { header, .metrics, .pipeline, .grid > div:first-child, footer, #logcard, #tablecard { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Order to Invoice Automation</h1>
+    <p>n8n workflow demo — idempotency, batching, retries with backoff, dead letter queue</p>
+  </div>
+  <span class="badge">LIVE DEMO</span>
+</header>
+
+<div class="wrap">
+  <div class="metrics">
+    <div class="metric"><div class="num" id="m-orders">0</div><div class="lbl">Orders accepted</div></div>
+    <div class="metric"><div class="num" id="m-invoices">0</div><div class="lbl">Invoices generated</div></div>
+    <div class="metric"><div class="num" id="m-dupes">0</div><div class="lbl">Duplicates blocked</div></div>
+    <div class="metric"><div class="num" id="m-batches">0</div><div class="lbl">Batches flushed</div></div>
+    <div class="metric"><div class="num" id="m-retries">0</div><div class="lbl">Retries used</div></div>
+    <div class="metric"><div class="num" id="m-dlq">0</div><div class="lbl">In dead letter queue</div></div>
+  </div>
+
+  <div class="pipeline"><div class="steps" id="steps">
+    <div class="step" data-s="webhook"><b>1. Webhook</b><span>order received</span></div><div class="arrow">&rarr;</div>
+    <div class="step" data-s="validate"><b>2. Validate</b><span>schema + totals</span></div><div class="arrow">&rarr;</div>
+    <div class="step" data-s="idempotency"><b>3. Idempotency</b><span>key + payload hash</span></div><div class="arrow">&rarr;</div>
+    <div class="step" data-s="batch"><b>4. Batch Queue</b><span>5 orders or 4 sec</span></div><div class="arrow">&rarr;</div>
+    <div class="step" data-s="invoice"><b>5. Invoice</b><span>tax + discount</span></div><div class="arrow">&rarr;</div>
+    <div class="step" data-s="deliver"><b>6. Deliver</b><span>retry + backoff</span></div><div class="arrow">&rarr;</div>
+    <div class="step" data-s="dlq"><b>7. DLQ</b><span>manual replay</span></div>
+  </div></div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2>Place an order</h2>
+        <label>Customer</label><input id="f-customer" value="Acme Ltd">
+        <label>Billing email</label><input id="f-email" value="billing@acme.example">
+        <label>Product</label>
+        <select id="f-product">
+          <option value="Pro Plan|49">Pro Plan — $49/mo</option>
+          <option value="Team Plan|99">Team Plan — $99/mo</option>
+          <option value="Onboarding Setup|199">Onboarding Setup — $199</option>
+          <option value="Support Hours|75">Support Hours — $75/hr</option>
+        </select>
+        <div class="row2">
+          <div><label>Quantity</label><input id="f-qty" type="number" value="2" min="1"></div>
+          <div><label>Discount %</label><input id="f-discount" type="number" value="10" min="0" max="90"></div>
+        </div>
+        <label>Idempotency-Key</label>
+        <div class="keyrow"><input id="f-key" readonly><button class="secondary" onclick="newKey()">New</button></div>
+        <label>Delivery provider behaviour</label>
+        <select id="f-failure">
+          <option value="ok">Healthy — delivers first try</option>
+          <option value="flaky">Flaky — fails twice, then succeeds</option>
+          <option value="down">Down — always fails (goes to DLQ)</option>
+        </select>
+        <button class="primary" onclick="placeOrder()">Place Order</button>
+        <button class="warn" onclick="placeOrder(true)">Resend Same Order (duplicate test)</button>
+        <button class="secondary" onclick="sampleBatch()">Add 5 Sample Orders (batch test)</button>
+        <p class="small">Same Idempotency-Key + same order = same invoice returned, never a second charge. Same key + different order = 409 conflict.</p>
+      </div>
+      <div class="card">
+        <h2>Batch queue</h2>
+        <div class="batchbar"><div class="batchfill" id="batchfill"></div></div>
+        <p class="small" id="batchlabel">0 / 5 orders queued. Flushes at 5 orders or after 4 seconds.</p>
+        <button class="secondary" onclick="flushNow('manual flush')">Flush Batch Now</button>
+        <button class="warn" id="replaybtn" onclick="replayDlq()" style="display:none">Replay Dead Letter Queue</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="card" id="invoicecard">
+        <h2>Latest invoice</h2>
+        <div id="invoice"><div class="empty">No invoice yet. Place an order to generate one.</div></div>
+        <button class="secondary" onclick="window.print()">Print / Save Invoice PDF</button>
+      </div>
+      <div class="card" id="tablecard">
+        <h2>All invoices</h2>
+        <table><thead><tr><th>Invoice</th><th>Customer</th><th>Batch</th><th>Total</th><th>Attempts</th><th>Status</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="6" class="empty">Nothing yet</td></tr></tbody></table>
+      </div>
+      <div class="card" id="logcard">
+        <h2>Workflow event log</h2>
+        <div id="log"><div class="empty">Events will appear here as the workflow runs.</div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<footer>
+  Built by Moeez Ul Islam. Importable n8n workflow, engine code and tests:
+  <a href="https://github.com/Moeez-Ul-Islam/order-invoice-automation" target="_blank" rel="noopener">github.com/Moeez-Ul-Islam/order-invoice-automation</a><br>
+  Demo note: delivery provider is simulated in the browser. The n8n workflow uses the same logic with a real webhook.
+</footer>
+
+<script src="engine.js"></script>
+<script>
+var failureMode = 'ok';
+var engine = new InvoiceEngine.Engine({
+  batchSize: 5, batchWindowMs: 4000, maxRetries: 3,
+  sender: function (invoice, attempt) {
+    if (failureMode === 'down') throw new Error('provider 503');
+    if (failureMode === 'flaky' && attempt < 3) throw new Error('provider timeout');
+    return true;
+  }
+});
+var flushTimer = null, renderedEvents = 0;
+
+function newKey() {
+  document.getElementById('f-key').value =
+    'ord-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+newKey();
+
+function readOrder() {
+  var parts = document.getElementById('f-product').value.split('|');
+  return {
+    customer: document.getElementById('f-customer').value,
+    email: document.getElementById('f-email').value,
+    currency: 'USD',
+    discountPct: Number(document.getElementById('f-discount').value || 0),
+    items: [{ name: parts[0], qty: Number(document.getElementById('f-qty').value || 1), unitPrice: Number(parts[1]) }]
+  };
+}
+
+function lightStep(name) {
+  document.querySelectorAll('.step').forEach(function (el) {
+    el.classList.toggle('active', el.dataset.s === name);
+  });
+  setTimeout(function () {
+    document.querySelectorAll('.step').forEach(function (el) { el.classList.remove('active'); });
+  }, 900);
+}
+
+function scheduleFlush() {
+  if (flushTimer) return;
+  flushTimer = setTimeout(function () { flushTimer = null; flushNow('batch window expired (4s)'); }, 4000);
+}
+
+function placeOrder(isResend) {
+  failureMode = document.getElementById('f-failure').value;
+  lightStep('webhook');
+  try {
+    var res = engine.submit(readOrder(), document.getElementById('f-key').value);
+    lightStep(res.duplicate ? 'idempotency' : 'batch');
+    if (!res.duplicate) {
+      if (res.batchReady) { clearTimeout(flushTimer); flushTimer = null; flushNow('batch full (5 orders)'); }
+      else scheduleFlush();
+      if (!isResend) { /* keep key so Resend proves idempotency; user can press New */ }
+    }
+    render(res.invoice);
+  } catch (e) {
+    engine.log('conflict', 'Rejected (' + (e.code || 400) + '): ' + e.message);
+    render(null);
+  }
+}
+
+function sampleBatch() {
+  failureMode = document.getElementById('f-failure').value;
+  var names = ['Northwind', 'Globex', 'Initech', 'Umbrella Co', 'Stark Labs'];
+  names.forEach(function (n, i) {
+    engine.submit({
+      customer: n, email: 'billing@' + n.toLowerCase().replace(/[^a-z]/g, '') + '.example',
+      currency: 'USD', discountPct: 0,
+      items: [{ name: 'Team Plan', qty: i + 1, unitPrice: 99 }]
+    }, 'sample-' + Date.now().toString(36) + '-' + i);
+  });
+  clearTimeout(flushTimer); flushTimer = null;
+  flushNow('batch full (5 orders)');
+}
+
+function flushNow(reason) {
+  if (!engine.queue.length) { render(null); return; }
+  lightStep('invoice');
+  var results = engine.flush(reason);
+  setTimeout(function () { lightStep(engine.dlq.length ? 'dlq' : 'deliver'); }, 350);
+  render(results.length ? results[results.length - 1].invoice : null);
+}
+
+function replayDlq() {
+  failureMode = document.getElementById('f-failure').value;
+  var results = engine.replayDlq();
+  render(results.length ? results[results.length - 1].invoice : null);
+}
+
+function money(inv, n) { return inv.currency + ' ' + n.toFixed(2); }
+
+function render(latest) {
+  var s = engine.stats;
+  document.getElementById('m-orders').textContent = s.orders;
+  document.getElementById('m-invoices').textContent = engine.invoices.filter(function (i) { return i.batchId; }).length;
+  document.getElementById('m-dupes').textContent = s.duplicatesBlocked;
+  document.getElementById('m-batches').textContent = s.batches;
+  document.getElementById('m-retries').textContent = s.retries;
+  document.getElementById('m-dlq').textContent = engine.dlq.length;
+  document.getElementById('batchfill').style.width = (engine.queue.length / engine.batchSize * 100) + '%';
+  document.getElementById('batchlabel').textContent =
+    engine.queue.length + ' / ' + engine.batchSize + ' orders queued. Flushes at 5 orders or after 4 seconds.';
+  document.getElementById('replaybtn').style.display = engine.dlq.length ? 'block' : 'none';
+
+  var rows = engine.invoices.slice().reverse().map(function (inv) {
+    return '<tr><td><b>' + inv.number + '</b></td><td>' + inv.customer + '</td><td>' + (inv.batchId || '—') +
+      '</td><td>' + money(inv, inv.totals.total) + '</td><td>' + inv.attempts.length +
+      '</td><td><span class="pill ' + inv.status + '">' + inv.status + '</span></td></tr>';
+  }).join('');
+  document.getElementById('rows').innerHTML = rows || '<tr><td colspan="6" class="empty">Nothing yet</td></tr>';
+
+  if (latest) {
+    var lines = latest.items.map(function (it) {
+      return '<tr><td>' + it.name + '</td><td>' + it.qty + '</td><td>' + money(latest, it.unitPrice) +
+        '</td><td>' + money(latest, it.qty * it.unitPrice) + '</td></tr>';
+    }).join('');
+    document.getElementById('invoice').innerHTML =
+      '<div class="invoice"><div class="head"><div><b>' + latest.number + '</b><div class="small">' +
+      latest.customer + ' · ' + latest.email + '</div></div><span class="pill ' + latest.status + '">' + latest.status + '</span></div>' +
+      '<table><thead><tr><th>Item</th><th>Qty</th><th>Unit</th><th>Amount</th></tr></thead><tbody>' + lines + '</tbody></table>' +
+      '<table><tbody>' +
+      '<tr><td>Subtotal</td><td style="text-align:right">' + money(latest, latest.totals.subtotal) + '</td></tr>' +
+      '<tr><td>Discount (' + latest.discountPct + '%)</td><td style="text-align:right">−' + money(latest, latest.totals.discount) + '</td></tr>' +
+      '<tr><td>Tax (5%)</td><td style="text-align:right">' + money(latest, latest.totals.tax) + '</td></tr>' +
+      '</tbody></table><div class="total">Total ' + money(latest, latest.totals.total) + '</div>' +
+      '<p class="small">Idempotency-Key: ' + latest.idempotencyKey + '</p></div>';
+  }
+
+  var logEl = document.getElementById('log');
+  if (renderedEvents === 0 && engine.events.length) logEl.innerHTML = '';
+  for (; renderedEvents < engine.events.length; renderedEvents++) {
+    var ev = engine.events[renderedEvents];
+    var div = document.createElement('div');
+    div.innerHTML = '<span class="t">' + ev.at.slice(11, 19) + '</span> <span class="' + ev.type + '">' + ev.message + '</span>';
+    logEl.appendChild(div);
+  }
+  logEl.scrollTop = logEl.scrollHeight;
+}
+render(null);
+</script>
+</body>
+</html>
